@@ -89,6 +89,9 @@ class Komga(
     private val apiKey
         get() = preferences.getString(PREF_API_KEY, "")!!
 
+    private val pageSize
+        get() = preferences.getString(PREF_PAGE_SIZE, "")!!
+
     private val defaultLibraries
         get() = preferences.getStringSet(PREF_DEFAULT_LIBRARIES, emptySet())!!
 
@@ -137,6 +140,7 @@ class Komga(
                 },
             )
             .addQueryParameter("page", (page - 1).toString())
+            .addQueryParameter("size", pageSize)
 
         val searchTerm = query.trim().replace(LUCENE_RESERVED, """\\$0""").replace(LUCENE_OPERATOR) { it.value.lowercase() }
         val sort = filters.firstInstanceOrNull<SeriesSort>()?.state
@@ -153,10 +157,15 @@ class Komga(
                         TYPE_BOOKS -> "metadata.title"
                         else -> "name"
                     }
+
                     sort.index == 2 -> "createdDate"
                     sort.index == 3 -> "lastModifiedDate"
+                    sort.index == 4 -> "readDate"
+                    sort.index == 5 -> "booksMetadata.releaseDate"
+                    sort.index == 6 -> "booksCount"
+                    sort.index == 7 -> "name"
                     // Komga only sorts series randomly
-                    type == TYPE_SERIES -> "random"
+                    type == TYPE_SERIES || sort.index == 8 -> "random"
                     else -> null
                 }
                 field?.let { "$it,${if (sort.ascending) "asc" else "desc"}" }
@@ -171,18 +180,25 @@ class Komga(
             return processSeriesPage(client.get(url.build(), Fetch.XHR), baseUrl)
         }
 
+        val queryMode = filters.filterIsInstance<QueryModeFilter>().firstOrNull()?.let { it.values[it.state] } ?: QueryMode.OR
+        val tagSep = filters.filterIsInstance<TagSepFilter>().firstOrNull()?.state?.takeIf { it.isNotEmpty() } ?: ","
         val conditions = buildList {
             add(ConditionDto(deleted = OperatorDto("isFalse")))
             collection?.id?.let { add(ConditionDto(collectionId = OperatorDto("is", it))) }
             if (libraryFilter == null && defaultLibraries.isNotEmpty()) {
                 add(ConditionDto(anyOf = defaultLibraries.map { ConditionDto(libraryId = OperatorDto("is", it)) }))
             }
-            filters.filterIsInstance<ConditionFilter>()
-                .filter { type == TYPE_SERIES || it.appliesToBooks }
+            filters.filterIsInstance<ConditionFilter>().filter { type == TYPE_SERIES || it.appliesToBooks }
                 .groupBy { it.key }
-                .map { (_, group) -> group.flatMap { it.alternatives() } }
+                .map { (_, group) -> group.flatMap { it.alternatives(tagSep) } }
                 .filter { it.isNotEmpty() }
-                .forEach { add(ConditionDto(anyOf = it)) }
+                .let { cond ->
+                    if (queryMode == QueryMode.OR) {
+                        cond.forEach { add(ConditionDto(anyOf = it)) }
+                    } else {
+                        cond.forEach { add(ConditionDto(allOf = it)) }
+                    }
+                }
         }
 
         val body = SearchDto(ConditionDto(allOf = conditions), searchTerm.ifEmpty { null }).toJsonRequestBody()
@@ -232,7 +248,10 @@ class Komga(
         } else if (response.isFromBook()) {
             response.parseAs<BookDto>().toSManga(baseUrl)
         } else {
-            response.parseAs<SeriesDto>().toSManga(baseUrl)
+            response.parseAs<SeriesDto>().let {
+                val collections = client.get("$baseUrl/api/v1/series/${it.id}/collections", Fetch.XHR).parseAs<List<CollectionDto>>()
+                it.toCompleteSManga(baseUrl, collections)
+            }
         }
     }
 
@@ -283,9 +302,7 @@ class Komga(
                     chapterNumber = if (!isFromReadList) book.metadata.numberSort else index + 1F
                     this.url = "$baseUrl/api/v1/books/${book.id}"
                     name = book.getChapterName(chapterNameTemplate, isFromReadList, manga.title)
-                    scanlator = book.metadata.authors
-                        .filter { it.role == "translator" }
-                        .joinToString(separator) { it.name }
+                    scanlator = if (isFromReadList) "" else book.getChapterName("{pages} Pages - {size}", false, manga.title)
                     // XXX: `Book.fileLastModified` actually uses the server's running timezone,
                     // not UTC, even if the timestamp ends with a Z! We cannot determine the
                     // server's timezone, which is why this is a last resort option.
@@ -329,18 +346,48 @@ class Komga(
             filterData?.collections?.takeIf { it.isNotEmpty() }
                 ?.map { CollectionFilterEntry(it.name, it.id, it.ordered) }
                 ?.let { add(CollectionSelect(listOf(CollectionFilterEntry("None")) + it)) }
+            add(QueryModeFilter())
             filterData?.libraries?.takeIf { it.isNotEmpty() }
                 ?.let { add(LibraryFilter(it, defaultLibraries)) }
-            fun addOptions(name: String, options: List<MultiSelectOption>?, appliesToBooks: Boolean = true, toCondition: (String) -> ConditionDto) {
+            fun addOptions(
+                name: String,
+                options: List<MultiSelectOption>?,
+                appliesToBooks: Boolean = true,
+                toCondition: (String) -> ConditionDto,
+            ) {
                 if (!options.isNullOrEmpty()) add(MultiSelectFilter(name, options, appliesToBooks, toCondition))
             }
+
             val status = listOf("Ongoing", "Ended", "Abandoned", "Hiatus").map { MultiSelectOption(it, it.uppercase(Locale.ROOT)) }
             addOptions("Status", status, appliesToBooks = false) { ConditionDto(seriesStatus = OperatorDto("is", it)) }
-            addOptions("Genres", filterData?.genres?.map(::MultiSelectOption), appliesToBooks = false) { ConditionDto(genre = OperatorDto("is", it)) }
+            addOptions(
+                "Genres",
+                filterData?.genres?.map(::MultiSelectOption),
+                appliesToBooks = false,
+            ) { ConditionDto(genre = OperatorDto("is", it)) }
             addOptions("Tags", filterData?.tags?.map(::MultiSelectOption)) { ConditionDto(tag = OperatorDto("is", it)) }
-            addOptions("Publishers", filterData?.publishers?.map(::MultiSelectOption), appliesToBooks = false) { ConditionDto(publisher = OperatorDto("is", it)) }
+            addOptions(
+                "Publishers",
+                filterData?.publishers?.map(::MultiSelectOption),
+                appliesToBooks = false,
+            ) { ConditionDto(publisher = OperatorDto("is", it)) }
+            addOptions(
+                "Languages",
+                filterData?.languages?.map(::MultiSelectOption),
+                appliesToBooks = false,
+            ) { ConditionDto(language = OperatorDto("is", codeFromLang(it))) }
             addAll(filterData?.authors.orEmpty().map { (role, authors) -> AuthorGroup(role, authors.map { AuthorFilter(it) }) })
             add(SeriesSort())
+            add(Filter.Separator())
+            add(TextFilter("Genres") { ConditionDto(genre = OperatorDto("is", it)) })
+            add(TextFilter("Tags") { ConditionDto(tag = OperatorDto("is", it)) })
+            add(TextFilter("Publishers") { ConditionDto(publisher = OperatorDto("is", it)) })
+            add(TextFilter("Languages") { ConditionDto(language = OperatorDto("is", codeFromLang(it))) })
+            add(TextFilter("Writers", "author") { ConditionDto(author = OperatorDto("is", AuthorMatchDto(it, "writer"))) })
+            add(TextFilter("Pencillers", "author") { ConditionDto(author = OperatorDto("is", AuthorMatchDto(it, "penciller"))) })
+            add(Filter.Separator())
+            add(Filter.Header("Default to comma (,) if empty"))
+            add(TagSepFilter("Tags Separator"))
         }
 
         return FilterList(filters)
@@ -366,6 +413,7 @@ class Komga(
         } else {
             "Currently not logged in"
         }
+
         val libraries = preferences.libraries.parseAs<List<LibraryDto>>()
         val defaultLibraryPref = MultiSelectListPreference(screen.context).apply {
             key = PREF_DEFAULT_LIBRARIES
@@ -498,6 +546,21 @@ class Komga(
 
         screen.addPreference(defaultLibraryPref)
 
+        screen.addEditTextPreference(
+            title = "Items per Page",
+            default = "20",
+            summary = pageSize.ifBlank { "20" },
+            inputType = InputType.TYPE_CLASS_NUMBER,
+            validate = {
+                when (val page = it.toIntOrNull(10)) {
+                    is Int -> page > 0
+                    else -> false
+                }
+            },
+            validationMessage = "Page must be a number more than 0",
+            key = PREF_PAGE_SIZE,
+        )
+
         val values = hashMapOf(
             "title" to "",
             "seriesTitle" to "",
@@ -558,15 +621,18 @@ class Komga(
         val genres: Set<String>,
         val tags: Set<String>,
         val publishers: Set<String>,
+        val languages: Set<String>,
         val authors: Map<String, List<AuthorDto>>, // roles to list of authors
     )
 
     override suspend fun fetchFilterData(): JsonElement = coroutineScope {
         val libraries = async { client.get("$baseUrl/api/v1/libraries", Fetch.XHR).parseAs<List<LibraryDto>>() }
-        val collections = async { client.get("$baseUrl/api/v1/collections?unpaged=true", Fetch.XHR).parseAs<PageWrapperDto<CollectionDto>>().content }
+        val collections =
+            async { client.get("$baseUrl/api/v1/collections?unpaged=true", Fetch.XHR).parseAs<PageWrapperDto<CollectionDto>>().content }
         val genres = async { client.get("$baseUrl/api/v1/genres", Fetch.XHR).parseAs<Set<String>>() }
         val tags = async { client.get("$baseUrl/api/v1/tags", Fetch.XHR).parseAs<Set<String>>() }
         val publishers = async { client.get("$baseUrl/api/v1/publishers", Fetch.XHR).parseAs<Set<String>>() }
+        val languages = async { client.get("$baseUrl/api/v1/languages", Fetch.XHR).parseAs<Set<String>>() }
         val authors = async { client.get("$baseUrl/api/v1/authors", Fetch.XHR).parseAs<List<AuthorDto>>().groupBy { it.role } }
 
         FilterData(
@@ -575,6 +641,7 @@ class Komga(
             genres = genres.await(),
             tags = tags.await(),
             publishers = publishers.await(),
+            languages = languages.await(),
             authors = authors.await(),
         ).toJsonElement()
     }
@@ -607,9 +674,10 @@ private const val PREF_USERNAME = "Username"
 private const val PREF_PASSWORD = "Password"
 private const val PREF_API_KEY = "API key"
 private const val PREF_LIBRARY_LIST = "library_list"
+private const val PREF_PAGE_SIZE = "Number of items per page to fetch"
 private const val PREF_DEFAULT_LIBRARIES = "Default libraries"
 private const val PREF_CHAPTER_NAME_TEMPLATE = "Chapter name template"
-private const val PREF_CHAPTER_NAME_TEMPLATE_DEFAULT = "{number} - {title} ({size})"
+private const val PREF_CHAPTER_NAME_TEMPLATE_DEFAULT = "{number} - {title}"
 private const val PREF_SCANLATOR_SEP = "Scanlator seperator"
 private const val PREF_SCANLATOR_SEP_DEFAULT = ","
 
