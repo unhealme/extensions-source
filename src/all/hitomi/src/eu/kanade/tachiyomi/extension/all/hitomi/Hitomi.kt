@@ -15,7 +15,6 @@ import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
 import keiyoushi.utils.array
-import keiyoushi.utils.boolean
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.string
 import keiyoushi.utils.tryParseDate
@@ -554,7 +553,7 @@ abstract class Hitomi : KeiSource() {
                 scheme("https")
                 host(IMAGE_LOOPBACK_HOST)
                 addQueryParameter(IMAGE_THUMBNAIL, "true")
-                addQueryParameter(IMAGE_GIF, it.isGif.toString())
+                addQueryParameter(IMAGE_EXT, it.ext)
                 fragment(it.hash)
             }.toString()
         }
@@ -572,7 +571,7 @@ abstract class Hitomi : KeiSource() {
                 files.forEach {
                     addJsonObject {
                         put("hash", it.hash)
-                        put("is_gif", it.isGif)
+                        put("ext", it.ext)
                     }
                 }
             }
@@ -628,7 +627,7 @@ abstract class Hitomi : KeiSource() {
             val imageUrl = HttpUrl.Builder().apply {
                 scheme("https")
                 host(IMAGE_LOOPBACK_HOST)
-                addQueryParameter(IMAGE_GIF, imgj["is_gif"]!!.boolean.toString())
+                addQueryParameter(IMAGE_EXT, imgj["ext"]!!.string)
                 fragment(imgj["hash"]!!.string)
             }.toString()
 
@@ -728,8 +727,7 @@ abstract class Hitomi : KeiSource() {
         }
         val hash = request.url.fragment!!
         val isThumb = request.url.queryParameter(IMAGE_THUMBNAIL) == "true"
-        val isGif = request.url.queryParameter(IMAGE_GIF) == "true"
-        val ext = if (isGif) "webp" else "avif"
+        val ext = request.url.queryParameter(IMAGE_EXT)!!
         val imageId = imageIdFromHash(hash)
         val subDomainOffset = runBlocking { subdomainOffset(imageId) }
         val subDomain = subDomainFromOffset(subDomainOffset, ext, isThumb)
@@ -750,4 +748,4 @@ abstract class Hitomi : KeiSource() {
 
 const val IMAGE_LOOPBACK_HOST = "127.0.0.1"
 const val IMAGE_THUMBNAIL = "is_thumbnail"
-const val IMAGE_GIF = "is_gif"
+const val IMAGE_EXT = "img_ext"

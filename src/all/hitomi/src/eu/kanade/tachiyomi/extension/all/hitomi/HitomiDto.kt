@@ -29,9 +29,15 @@ class Gallery(
 @Serializable
 class ImageFile(
     val hash: String,
+    private val hasavif: Int?,
     private val name: String,
 ) {
-    val isGif get() = name.endsWith(".gif") || name.endsWith(".webp")
+    val ext
+        get() = if (name.endsWith(".gif") || name.endsWith(".webp") || hasavif != 1) {
+            "webp"
+        } else {
+            "avif"
+        }
 }
 
 @Serializable
