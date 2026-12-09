@@ -1,8 +1,15 @@
 package eu.kanade.tachiyomi.extension.all.hitomi
 
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.UpdateStrategy
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import okhttp3.HttpUrl
 
 interface HasTagForm {
     val tagged: String
@@ -24,6 +31,7 @@ class Gallery(
     val characters: List<Character>?,
     val parodys: List<Parody>?,
     val files: List<ImageFile>,
+    val related: List<Int> = emptyList(),
 )
 
 @Serializable
@@ -33,11 +41,12 @@ class ImageFile(
     private val name: String,
 ) {
     val ext
-        get() = if (name.endsWith(".gif") || name.endsWith(".webp") || hasavif != 1) {
+        get() = if ((isGif && !hasNewDecoder) || hasavif != 1) {
             "webp"
         } else {
             "avif"
         }
+    val isGif get() = name.endsWith(".gif") || name.endsWith(".webp")
 }
 
 @Serializable
@@ -88,13 +97,53 @@ class Parody(
     override val tagged get() = "Series:${parody.toCamelCase()}"
 }
 
+internal fun Gallery.toSManga() = SManga(galleryurl, title).apply {
+    author = groups?.joinToString { it.formatted }
+    artist = artists?.joinToString { it.formatted }
+    genre = buildList {
+        artists?.tagAll()?.forEach { add(it) }
+        groups?.tagAll()?.forEach { add(it) }
+        type?.let { add("Type:" + galleryType.getOrElse(it) { it }) }
+        language?.let { add("Language:" + it.replaceFirstChar { ch -> ch.uppercase() }) }
+        parodys?.tagAll()?.forEach { add(it) }
+        characters?.tagAll()?.forEach { add(it) }
+        tags?.tagAll()?.sorted()?.forEach { add(it) }
+    }.joinToString()
+    thumbnailUrl = files.firstOrNull()?.let {
+        HttpUrl.Builder().apply {
+            scheme("https")
+            host(IMAGE_LOOPBACK_HOST)
+            addQueryParameter(IMAGE_THUMBNAIL, "true")
+            addQueryParameter(IMAGE_EXT, it.ext)
+            fragment(it.hash)
+        }.toString()
+    }
+    description = buildString {
+        append("Gallery ID: ${id.content}")
+        if (!japaneseTitle.isNullOrBlank()) append("\nJapanese Title: $japaneseTitle")
+    }
+    status = SManga.Status.COMPLETED
+    updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
+    memo = buildJsonObject {
+        put("gallery_id", id)
+        put("date", date)
+        putJsonArray("files") {
+            files.forEach {
+                addJsonObject {
+                    put("hash", it.hash)
+                    put("ext", it.ext)
+                }
+            }
+        }
+    }
+}
+
 fun List<HasTagForm>.tagAll(): List<String> = this.map { it.tagged }
 
-private fun String.toCamelCase(): String {
-    val result = StringBuilder(length)
+private fun String.toCamelCase(): String = buildString(length) {
     var capitalize = true
-    for (char in this) {
-        result.append(
+    for (char in this@toCamelCase) {
+        append(
             if (capitalize) {
                 char.uppercase()
             } else {
@@ -103,5 +152,4 @@ private fun String.toCamelCase(): String {
         )
         capitalize = char.isWhitespace() or (char in ":.+-!/\\")
     }
-    return result.toString()
 }

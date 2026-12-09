@@ -9,7 +9,7 @@ fun getFilters(): FilterList = FilterList(
     TypeFilter("Types"),
     Filter.Separator(),
     Filter.Header("Default to comma (,) if empty"),
-    TextFilter("Tags Separator", "sep"),
+    TagSepFilter("Tags Separator"),
     Filter.Header("Prepend with dash (-) to exclude"),
     TextFilter("Groups", "group"),
     TextFilter("Artists", "artist"),
@@ -21,6 +21,7 @@ fun getFilters(): FilterList = FilterList(
     TextFilter("Tags", "tag"),
 )
 
+internal open class TagSepFilter(name: String) : Filter.Text(name)
 internal open class TextFilter(name: String, val type: String) : Filter.Text(name)
 internal open class SortFilter(
     name: String,
